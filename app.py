@@ -11,6 +11,8 @@ from ddl_parser import DDLParser
 from data_generator import DataGenerator
 from data_storage import DataStorage
 from config import Config
+from chat_interface import ChatInterface
+import time
 
 
 # Page configuration
@@ -36,6 +38,20 @@ if 'data_generator' not in st.session_state:
         st.error(f"Failed to initialize data generator: {str(e)}")
 if 'data_storage' not in st.session_state:
     st.session_state.data_storage = DataStorage()
+if 'chat_history' not in st.session_state:
+    st.session_state.chat_history = []
+if 'chat_interface' not in st.session_state:
+    try:
+        if st.session_state.data_generator and hasattr(st.session_state.data_generator, 'client'):
+            st.session_state.chat_interface = ChatInterface(
+                st.session_state.data_generator.client,
+                st.session_state.data_generator.model_name
+            )
+        else:
+            st.session_state.chat_interface = None
+    except Exception as e:
+        st.session_state.chat_interface = None
+        st.error(f"Failed to initialize chat interface: {str(e)}")
 
 
 def main():
@@ -276,31 +292,194 @@ def render_data_generation_page():
 def render_talk_to_data_page():
     """Render the talk to your data page."""
     st.header("💬 Talk to your Data")
-    st.info("🚧 This feature will be implemented in Phase 2 & 3")
+    st.markdown("Ask questions about your data in natural language. I'll generate SQL queries, execute them, and create visualizations.")
     
-    # List available sessions
-    sessions = st.session_state.data_storage.list_sessions()
+    # Check if chat interface is available
+    if st.session_state.chat_interface is None:
+        st.error("❌ Chat interface not available. Please ensure data generator is initialized.")
+        return
     
-    if sessions:
-        st.subheader("Available Data Sessions")
-        session_options = [f"{s['session_id']} ({s.get('created_at', 'Unknown date')})" for s in sessions]
-        selected_session = st.selectbox("Select a data session", session_options)
+    # Database connection status
+    try:
+        if st.session_state.chat_interface.db_manager.test_connection():
+            st.success("✅ Connected to database")
+        else:
+            st.warning("⚠️ Database connection issue. Please check your PostgreSQL configuration.")
+    except Exception as e:
+        st.error(f"❌ Database connection error: {str(e)}")
+        st.info("💡 Tip: Make sure PostgreSQL is running: `docker-compose up -d postgres`")
+        return
+    
+    # Display database schema info
+    with st.expander("📋 Database Schema", expanded=False):
+        schemas = st.session_state.chat_interface.get_schema_info()
+        if schemas:
+            for table_name, schema_df in schemas.items():
+                st.write(f"**{table_name}**")
+                st.dataframe(schema_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No tables found in database. Generate some data first!")
+            
+            # Option to load generated data into database
+            if st.session_state.generated_data:
+                st.subheader("💾 Load Generated Data to Database")
+                st.info("You have generated data. Load it into PostgreSQL to query it.")
+                if st.button("📥 Load Generated Data to Database"):
+                    try:
+                        with st.spinner("Loading data to database..."):
+                            st.session_state.chat_interface.db_manager.load_data_to_database(
+                                st.session_state.generated_data,
+                                st.session_state.tables if st.session_state.tables else {}
+                            )
+                        st.success("✅ Data loaded to database successfully!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Error loading data: {str(e)}")
+            
+            # Option to load from saved session
+            sessions = st.session_state.data_storage.list_sessions()
+            if sessions:
+                st.subheader("📂 Load from Saved Session")
+                session_options = [f"{s['session_id']} ({s.get('created_at', 'Unknown date')})" for s in sessions]
+                selected_session = st.selectbox("Select a data session to load", session_options)
+                
+                if st.button("📥 Load Selected Session to Database"):
+                    try:
+                        session_id = sessions[session_options.index(selected_session)]['session_id']
+                        loaded_data = st.session_state.data_storage.load_data(session_id)
+                        
+                        with st.spinner("Loading data to database..."):
+                            st.session_state.chat_interface.db_manager.load_data_to_database(loaded_data)
+                        st.success(f"✅ Loaded {len(loaded_data)} table(s) to database!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Error loading session: {str(e)}")
+    
+    # Chat interface
+    st.subheader("💭 Conversation")
+    
+    # Display chat history
+    chat_container = st.container()
+    with chat_container:
+        for i, message in enumerate(st.session_state.chat_history):
+            with st.chat_message(message["role"]):
+                st.write(message["content"])
+                
+                # Show SQL query if available
+                if "sql" in message and message["sql"]:
+                    with st.expander("🔍 Generated SQL Query"):
+                        st.code(message["sql"], language="sql")
+                
+                # Show data table if available
+                if "data" in message and message["data"] is not None:
+                    st.write("**Query Results:**")
+                    st.dataframe(message["data"], use_container_width=True)
+                
+                # Show visualization if available
+                if "visualization" in message and message["visualization"]:
+                    st.write("**Visualization:**")
+                    st.image(message["visualization"], use_container_width=True)
+                
+                # Show errors if any
+                if "error" in message and message["error"]:
+                    st.error(f"❌ Error: {message['error']}")
+                
+                # Show warnings if any
+                if "warning" in message and message["warning"]:
+                    st.warning(message["warning"])
+    
+    # User input
+    user_query = st.chat_input("Ask a question about your data...")
+    
+    if user_query:
+        # Add user message to history
+        st.session_state.chat_history.append({
+            "role": "user",
+            "content": user_query
+        })
         
-        if selected_session:
-            session_id = sessions[session_options.index(selected_session)]['session_id']
+        # Display user message
+        with st.chat_message("user"):
+            st.write(user_query)
+        
+        # Process query with streaming effect
+        with st.chat_message("assistant"):
+            message_placeholder = st.empty()
+            
+            # Show thinking indicator
+            thinking_text = "🤔 Analyzing your query..."
+            message_placeholder.write(thinking_text)
+            
+            # Process query
             try:
-                loaded_data = st.session_state.data_storage.load_data(session_id)
-                st.success(f"✅ Loaded {len(loaded_data)} table(s)")
-                # Display tables
-                for table_name, rows in loaded_data.items():
-                    with st.expander(f"📊 {table_name} ({len(rows)} rows)"):
-                        if rows:
-                            df = pd.DataFrame(rows)
-                            st.dataframe(df.head(100), use_container_width=True)
+                response = st.session_state.chat_interface.process_query(user_query)
+                
+                # Build response content
+                response_parts = []
+                
+                if response.get('warning'):
+                    st.warning(response['warning'])
+                    response_parts.append(response['warning'])
+                
+                if response.get('error'):
+                    st.error(f"❌ {response['error']}")
+                    response_parts.append(f"Error: {response['error']}")
+                else:
+                    # Show SQL query
+                    if response.get('sql'):
+                        with st.expander("🔍 Generated SQL Query"):
+                            st.code(response['sql'], language="sql")
+                        response_parts.append("Generated SQL query and executed successfully.")
+                    
+                    # Show data results
+                    if response.get('data') is not None:
+                        df = response['data']
+                        if df.empty:
+                            response_parts.append("Query executed but returned no results.")
+                        else:
+                            st.write("**Query Results:**")
+                            st.dataframe(df, use_container_width=True)
+                            response_parts.append(f"Found {len(df)} row(s).")
+                    
+                    # Show visualization
+                    if response.get('visualization'):
+                        st.write("**Visualization:**")
+                        st.image(response['visualization'], use_container_width=True)
+                        response_parts.append("Generated visualization.")
+                
+                # Update message placeholder with final response
+                final_response = " ".join(response_parts) if response_parts else "Query processed."
+                message_placeholder.write(final_response)
+                
+                # Add assistant response to history
+                assistant_message = {
+                    "role": "assistant",
+                    "content": final_response,
+                    "sql": response.get('sql'),
+                    "data": response.get('data'),
+                    "visualization": response.get('visualization'),
+                    "error": response.get('error'),
+                    "warning": response.get('warning')
+                }
+                st.session_state.chat_history.append(assistant_message)
+                
             except Exception as e:
-                st.error(f"❌ Error loading session: {str(e)}")
-    else:
-        st.warning("No data sessions available. Generate some data first!")
+                error_msg = f"❌ Error processing query: {str(e)}"
+                message_placeholder.error(error_msg)
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": error_msg,
+                    "error": str(e)
+                })
+        
+        # Rerun to update the chat display
+        st.rerun()
+    
+    # Clear chat button
+    if st.session_state.chat_history:
+        if st.button("🗑️ Clear Chat History"):
+            st.session_state.chat_history = []
+            st.rerun()
 
 
 if __name__ == "__main__":
