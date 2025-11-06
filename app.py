@@ -327,14 +327,22 @@ def render_talk_to_data_page():
                 if st.button("📥 Load Generated Data to Database"):
                     try:
                         with st.spinner("Loading data to database..."):
-                            st.session_state.chat_interface.db_manager.load_data_to_database(
-                                st.session_state.generated_data,
-                                st.session_state.tables if st.session_state.tables else {}
-                            )
-                        st.success("✅ Data loaded to database successfully!")
-                        st.rerun()
+                            # Validate data exists
+                            if not st.session_state.generated_data:
+                                st.error("❌ No generated data available. Please generate data first.")
+                            else:
+                                st.session_state.chat_interface.db_manager.load_data_to_database(
+                                    st.session_state.generated_data,
+                                    st.session_state.tables if st.session_state.tables else {}
+                                )
+                                st.success("✅ Data loaded to database successfully!")
+                                # Refresh schemas
+                                st.session_state.chat_interface.refresh_schemas()
+                                st.rerun()
                     except Exception as e:
                         st.error(f"❌ Error loading data: {str(e)}")
+                        with st.expander("🔍 Error Details"):
+                            st.exception(e)
             
             # Option to load from saved session
             sessions = st.session_state.data_storage.list_sessions()

@@ -114,4 +114,15 @@ class ChatInterface:
     def get_schema_info(self) -> Dict:
         """Get database schema information."""
         return self.schemas
+    
+    def refresh_schemas(self):
+        """Refresh schema information from database."""
+        try:
+            if self.db_manager.connection is None:
+                self.db_manager.connect()
+            self.schemas = self.db_manager.get_all_schemas()
+        except Exception as e:
+            # Log error but don't raise
+            print(f"Warning: Failed to refresh schemas: {str(e)}")
+            self.schemas = {}
 

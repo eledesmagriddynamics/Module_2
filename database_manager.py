@@ -121,8 +121,19 @@ class DatabaseManager:
                 if not rows:
                     continue
                 
+                # Validate data format
+                if not isinstance(rows, list):
+                    raise ValueError(f"Data for table {table_name} must be a list of dictionaries, got {type(rows)}")
+                
                 # Create table if it doesn't exist
-                df = pd.DataFrame(rows)
+                try:
+                    df = pd.DataFrame(rows)
+                except Exception as e:
+                    raise ValueError(f"Failed to create DataFrame for table {table_name}: {str(e)}")
+                
+                if df.empty:
+                    continue
+                
                 self._create_table_from_dataframe(cursor, table_name, df, table_schemas.get(table_name) if table_schemas else None)
                 
                 # Clear existing data (optional - you might want to append instead)
@@ -139,8 +150,29 @@ class DatabaseManager:
                 
                 # Insert data
                 if not df.empty:
-                    # Convert DataFrame to list of tuples
-                    values = [tuple(row) for row in df.values]
+                    # Replace NaN with None for NULL values
+                    df = df.replace({pd.NA: None, pd.NaT: None})
+                    df = df.where(pd.notna(df), None)
+                    
+                    # Convert DataFrame to list of tuples, handling data types properly
+                    values = []
+                    for _, row in df.iterrows():
+                        row_values = []
+                        for val in row:
+                            # Convert pandas types to Python native types
+                            if pd.isna(val) or val is None:
+                                row_values.append(None)
+                            elif isinstance(val, pd.Timestamp):
+                                row_values.append(val.to_pydatetime())
+                            elif isinstance(val, (int, float, str, bool)):
+                                row_values.append(val)
+                            elif hasattr(val, 'item'):  # numpy scalar types
+                                row_values.append(val.item())
+                            else:
+                                # Convert to string as fallback
+                                row_values.append(str(val) if val is not None else None)
+                        values.append(tuple(row_values))
+                    
                     columns = ', '.join([f'"{col}"' for col in df.columns])
                     placeholders = ', '.join(['%s'] * len(df.columns))
                     
@@ -152,11 +184,17 @@ class DatabaseManager:
         except Exception as e:
             self.connection.rollback()
             cursor.close()
-            raise Exception(f"Failed to load data to database: {str(e)}")
+            # Provide more detailed error message
+            error_msg = f"Failed to load data to database: {str(e)}"
+            if "table" in str(e).lower() and "does not exist" in str(e).lower():
+                error_msg += "\nHint: Table creation may have failed. Check table names and column types."
+            elif "syntax" in str(e).lower():
+                error_msg += "\nHint: SQL syntax error. Check column names for special characters."
+            raise Exception(error_msg)
     
     def _create_table_from_dataframe(self, cursor, table_name: str, df: pd.DataFrame, table_schema=None):
         """Create table from DataFrame if it doesn't exist."""
-        # Check if table exists
+        # Check if table exists (use quoted identifier for case-sensitive names)
         cursor.execute("""
             SELECT EXISTS (
                 SELECT FROM information_schema.tables 
@@ -172,10 +210,29 @@ class DatabaseManager:
             columns = []
             for col in df.columns:
                 dtype = df[col].dtype
-                if pd.api.types.is_integer_dtype(dtype):
+                
+                # Handle object dtype (strings) - check if it's actually numeric or date
+                if pd.api.types.is_object_dtype(dtype):
+                    # Check sample values to determine type
+                    sample = df[col].dropna().head(10)
+                    if len(sample) > 0:
+                        # Try to infer type from sample
+                        try:
+                            pd.to_datetime(sample)
+                            sql_type = 'TIMESTAMP'
+                        except:
+                            # Check if it's numeric
+                            try:
+                                pd.to_numeric(sample)
+                                sql_type = 'DECIMAL(10, 2)'
+                            except:
+                                sql_type = 'TEXT'
+                    else:
+                        sql_type = 'TEXT'
+                elif pd.api.types.is_integer_dtype(dtype):
                     sql_type = 'INTEGER'
                 elif pd.api.types.is_float_dtype(dtype):
-                    sql_type = 'DECIMAL'
+                    sql_type = 'DECIMAL(10, 2)'  # Specify precision for DECIMAL
                 elif pd.api.types.is_datetime64_any_dtype(dtype):
                     sql_type = 'TIMESTAMP'
                 elif pd.api.types.is_bool_dtype(dtype):
@@ -185,8 +242,11 @@ class DatabaseManager:
                 
                 columns.append(f'"{col}" {sql_type}')
             
-            create_query = f'CREATE TABLE IF NOT EXISTS "{table_name}" ({", ".join(columns)});'
-            cursor.execute(create_query)
+            if columns:
+                create_query = f'CREATE TABLE IF NOT EXISTS "{table_name}" ({", ".join(columns)});'
+                cursor.execute(create_query)
+            else:
+                raise ValueError(f"Cannot create table {table_name}: no columns found")
     
     def test_connection(self) -> bool:
         """Test database connection."""

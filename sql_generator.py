@@ -51,6 +51,9 @@ class SQLQueryGenerator:
             # Extract SQL from markdown code blocks if present
             sql_query = self._extract_sql_from_response(sql_query)
             
+            # Normalize SQL to ensure table names are properly quoted
+            sql_query = self._normalize_table_names(sql_query, table_schemas)
+            
             return sql_query
         except Exception as e:
             raise Exception(f"Failed to generate SQL: {str(e)}")
@@ -82,13 +85,16 @@ User Query: {user_query}
 
 Instructions:
 1. Generate ONLY a valid PostgreSQL SQL query
-2. Use proper JOIN syntax when querying multiple tables
-3. Support aggregation functions (COUNT, SUM, AVG, MAX, MIN, etc.)
-4. Use proper WHERE clauses for filtering
-5. Use GROUP BY when aggregating data
-6. Use ORDER BY for sorting when appropriate
-7. Do NOT include any explanations or markdown formatting - just the SQL query
-8. If the query requires data that doesn't exist in the schema, return a comment explaining why
+2. IMPORTANT: Use double quotes around table names and column names (e.g., "Reviews", "customer_id") to handle case sensitivity
+3. Use proper JOIN syntax when querying multiple tables
+4. Support aggregation functions (COUNT, SUM, AVG, MAX, MIN, etc.)
+5. Use proper WHERE clauses for filtering
+6. Use GROUP BY when aggregating data
+7. Use ORDER BY for sorting when appropriate
+8. Do NOT include any explanations or markdown formatting - just the SQL query
+9. If the query requires data that doesn't exist in the schema, return a comment explaining why
+
+Example: SELECT * FROM "Reviews" WHERE "rating" > 4;
 
 SQL Query:"""
         
@@ -116,4 +122,47 @@ SQL Query:"""
             cleaned_lines.append(line)
         
         return '\n'.join(cleaned_lines).strip()
+    
+    def _normalize_table_names(self, sql_query: str, table_schemas: Dict) -> str:
+        """
+        Normalize SQL query to ensure table names are properly quoted.
+        PostgreSQL requires quoted identifiers for case-sensitive names.
+        """
+        # Get list of actual table names from schemas
+        actual_table_names = list(table_schemas.keys())
+        
+        # Sort by length (longest first) to avoid partial matches
+        actual_table_names.sort(key=len, reverse=True)
+        
+        # For each actual table name, replace unquoted occurrences with quoted version
+        for table_name in actual_table_names:
+            # Skip if already quoted in the query
+            if f'"{table_name}"' in sql_query:
+                continue
+            
+            # Pattern to match unquoted table name after SQL keywords
+            # Match: FROM table_name, JOIN table_name, UPDATE table_name, INSERT INTO table_name
+            # Also match: table_name.column (for qualified column names)
+            patterns = [
+                (r'\bFROM\s+' + re.escape(table_name) + r'\b', f'FROM "{table_name}"'),
+                (r'\bJOIN\s+' + re.escape(table_name) + r'\b', f'JOIN "{table_name}"'),
+                (r'\bUPDATE\s+' + re.escape(table_name) + r'\b', f'UPDATE "{table_name}"'),
+                (r'\bINTO\s+' + re.escape(table_name) + r'\b', f'INTO "{table_name}"'),
+                (r'\b' + re.escape(table_name) + r'\.', f'"{table_name}".'),
+            ]
+            
+            # Also handle case-insensitive matching
+            table_lower = table_name.lower()
+            patterns.extend([
+                (r'\bFROM\s+' + re.escape(table_lower) + r'\b', f'FROM "{table_name}"'),
+                (r'\bJOIN\s+' + re.escape(table_lower) + r'\b', f'JOIN "{table_name}"'),
+                (r'\bUPDATE\s+' + re.escape(table_lower) + r'\b', f'UPDATE "{table_name}"'),
+                (r'\bINTO\s+' + re.escape(table_lower) + r'\b', f'INTO "{table_name}"'),
+                (r'\b' + re.escape(table_lower) + r'\.', f'"{table_name}".'),
+            ])
+            
+            for pattern, replacement in patterns:
+                sql_query = re.sub(pattern, replacement, sql_query, flags=re.IGNORECASE)
+        
+        return sql_query
 
