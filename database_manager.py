@@ -83,7 +83,7 @@ class DatabaseManager:
             column_default
         FROM information_schema.columns
         WHERE table_schema = 'public' 
-        AND table_name = %s
+        AND LOWER(table_name) = LOWER(%s)
         ORDER BY ordinal_position;
         """
         
@@ -121,32 +121,20 @@ class DatabaseManager:
                 if not rows:
                     continue
                 
-                # Validate data format
-                if not isinstance(rows, list):
-                    raise ValueError(f"Data for table {table_name} must be a list of dictionaries, got {type(rows)}")
-                
                 # Create table if it doesn't exist
-                try:
-                    df = pd.DataFrame(rows)
-                except Exception as e:
-                    raise ValueError(f"Failed to create DataFrame for table {table_name}: {str(e)}")
+                df = pd.DataFrame(rows)
                 
-                if df.empty:
-                    continue
+                # Ensure table_name is a string
+                if not isinstance(table_name, str):
+                    table_name = str(table_name)
                 
                 self._create_table_from_dataframe(cursor, table_name, df, table_schemas.get(table_name) if table_schemas else None)
                 
                 # Clear existing data (optional - you might want to append instead)
-                # Check if table exists before truncating
-                cursor.execute("""
-                    SELECT EXISTS (
-                        SELECT FROM information_schema.tables 
-                        WHERE table_schema = 'public' 
-                        AND table_name = %s
-                    );
-                """, (table_name,))
-                if cursor.fetchone()[0]:
-                    cursor.execute(f'TRUNCATE TABLE "{table_name}" CASCADE;')
+                # Get actual table name as stored in PostgreSQL and truncate
+                actual_table_name = self._get_actual_table_name(cursor, table_name)
+                if actual_table_name:
+                    cursor.execute(f'TRUNCATE TABLE "{actual_table_name}" CASCADE;')
                 
                 # Insert data
                 if not df.empty:
@@ -173,10 +161,12 @@ class DatabaseManager:
                                 row_values.append(str(val) if val is not None else None)
                         values.append(tuple(row_values))
                     
+                    # Use actual table name for insert
+                    actual_table_name = self._get_actual_table_name(cursor, table_name)
                     columns = ', '.join([f'"{col}"' for col in df.columns])
                     placeholders = ', '.join(['%s'] * len(df.columns))
                     
-                    insert_query = f'INSERT INTO "{table_name}" ({columns}) VALUES ({placeholders})'
+                    insert_query = f'INSERT INTO "{actual_table_name}" ({columns}) VALUES ({placeholders})'
                     cursor.executemany(insert_query, values)
             
             self.connection.commit()
@@ -192,44 +182,30 @@ class DatabaseManager:
                 error_msg += "\nHint: SQL syntax error. Check column names for special characters."
             raise Exception(error_msg)
     
-    def _create_table_from_dataframe(self, cursor, table_name: str, df: pd.DataFrame, table_schema=None):
-        """Create table from DataFrame if it doesn't exist."""
-        # Check if table exists (use quoted identifier for case-sensitive names)
+    def _get_actual_table_name(self, cursor, table_name: str) -> str:
+        """Get the actual table name as stored in PostgreSQL (handles case sensitivity)."""
         cursor.execute("""
-            SELECT EXISTS (
-                SELECT FROM information_schema.tables 
-                WHERE table_schema = 'public' 
-                AND table_name = %s
-            );
+            SELECT table_name 
+            FROM information_schema.tables 
+            WHERE table_schema = 'public' 
+            AND LOWER(table_name) = LOWER(%s)
+            LIMIT 1;
         """, (table_name,))
         
-        table_exists = cursor.fetchone()[0]
-        
-        if not table_exists:
+        result = cursor.fetchone()
+        if result:
+            return result[0]  # Return the actual stored name
+        return table_name  # Return original if not found (will be created)
+    
+    def _create_table_from_dataframe(self, cursor, table_name: str, df: pd.DataFrame, table_schema=None):
+        """Create table from DataFrame if it doesn't exist."""
+        # Check if table exists (case-insensitive)
+        if not self._table_exists(cursor, table_name):
             # Create table based on DataFrame
             columns = []
             for col in df.columns:
                 dtype = df[col].dtype
-                
-                # Handle object dtype (strings) - check if it's actually numeric or date
-                if pd.api.types.is_object_dtype(dtype):
-                    # Check sample values to determine type
-                    sample = df[col].dropna().head(10)
-                    if len(sample) > 0:
-                        # Try to infer type from sample
-                        try:
-                            pd.to_datetime(sample)
-                            sql_type = 'TIMESTAMP'
-                        except:
-                            # Check if it's numeric
-                            try:
-                                pd.to_numeric(sample)
-                                sql_type = 'DECIMAL(10, 2)'
-                            except:
-                                sql_type = 'TEXT'
-                    else:
-                        sql_type = 'TEXT'
-                elif pd.api.types.is_integer_dtype(dtype):
+                if pd.api.types.is_integer_dtype(dtype):
                     sql_type = 'INTEGER'
                 elif pd.api.types.is_float_dtype(dtype):
                     sql_type = 'DECIMAL(10, 2)'  # Specify precision for DECIMAL
@@ -242,11 +218,19 @@ class DatabaseManager:
                 
                 columns.append(f'"{col}" {sql_type}')
             
-            if columns:
-                create_query = f'CREATE TABLE IF NOT EXISTS "{table_name}" ({", ".join(columns)});'
-                cursor.execute(create_query)
-            else:
-                raise ValueError(f"Cannot create table {table_name}: no columns found")
+            create_query = f'CREATE TABLE IF NOT EXISTS "{table_name}" ({", ".join(columns)});'
+            cursor.execute(create_query)
+    
+    def _table_exists(self, cursor, table_name: str) -> bool:
+        """Check if table exists (case-insensitive)."""
+        cursor.execute("""
+            SELECT EXISTS (
+                SELECT FROM information_schema.tables 
+                WHERE table_schema = 'public' 
+                AND LOWER(table_name) = LOWER(%s)
+            );
+        """, (table_name,))
+        return cursor.fetchone()[0]
     
     def test_connection(self) -> bool:
         """Test database connection."""

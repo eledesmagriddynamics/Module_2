@@ -292,7 +292,7 @@ def render_data_generation_page():
 def render_talk_to_data_page():
     """Render the talk to your data page."""
     st.header("💬 Talk to your Data")
-    st.markdown("Ask questions about your data in natural language. I'll generate SQL queries, execute them, and create visualizations.")
+    st.markdown("Upload your generated data file to start querying it with natural language.")
     
     # Check if chat interface is available
     if st.session_state.chat_interface is None:
@@ -301,14 +301,108 @@ def render_talk_to_data_page():
     
     # Database connection status
     try:
-        if st.session_state.chat_interface.db_manager.test_connection():
-            st.success("✅ Connected to database")
-        else:
-            st.warning("⚠️ Database connection issue. Please check your PostgreSQL configuration.")
+        if not st.session_state.chat_interface.db_manager.test_connection():
+            st.error("❌ Database connection issue. Please check your PostgreSQL configuration.")
+            st.info("💡 Tip: Make sure PostgreSQL is running: `docker compose up -d postgres`")
+            return
     except Exception as e:
         st.error(f"❌ Database connection error: {str(e)}")
-        st.info("💡 Tip: Make sure PostgreSQL is running: `docker-compose up -d postgres`")
+        st.info("💡 Tip: Make sure PostgreSQL is running: `docker compose up -d postgres`")
         return
+    
+    # Initialize data loaded flag in session state
+    if 'data_loaded' not in st.session_state:
+        st.session_state.data_loaded = False
+    
+    # Check if data is already loaded
+    schemas = st.session_state.chat_interface.get_schema_info()
+    if schemas and len(schemas) > 0:
+        st.session_state.data_loaded = True
+    
+    # Step 1: Upload data file
+    if not st.session_state.data_loaded:
+        st.subheader("📤 Step 1: Upload Generated Data")
+        st.info("📋 Please upload a ZIP file containing your generated data (downloaded from the 'Data Generation' tab).")
+        
+        uploaded_file = st.file_uploader(
+            "Upload ZIP file with generated data",
+            type=['zip'],
+            help="Upload a ZIP file that was downloaded from the Data Generation tab"
+        )
+        
+        if uploaded_file is not None:
+            try:
+                with st.spinner("📥 Loading data from ZIP file..."):
+                    # Load data from ZIP
+                    loaded_data = st.session_state.data_storage.load_from_zip(uploaded_file)
+                    
+                    if loaded_data:
+                        st.success(f"✅ Loaded {len(loaded_data)} table(s) from ZIP file!")
+                        
+                        # Show preview of loaded tables
+                        with st.expander("📋 Preview loaded tables"):
+                            for table_name, rows in loaded_data.items():
+                                st.write(f"**{table_name}**: {len(rows)} rows")
+                        
+                        # Load data into database
+                        st.subheader("💾 Step 2: Load Data to Database")
+                        if st.button("📥 Load Data to Database", type="primary"):
+                            try:
+                                with st.spinner("Loading data to database..."):
+                                    st.session_state.chat_interface.db_manager.load_data_to_database(loaded_data)
+                                    st.session_state.chat_interface.refresh_schemas()
+                                    st.session_state.data_loaded = True
+                                    st.success("✅ Data loaded to database successfully!")
+                                    st.rerun()
+                            except Exception as e:
+                                st.error(f"❌ Error loading data to database: {str(e)}")
+                                with st.expander("🔍 Error Details"):
+                                    st.exception(e)
+                    else:
+                        st.warning("⚠️ No data found in ZIP file. Please check the file format.")
+            except Exception as e:
+                st.error(f"❌ Error reading ZIP file: {str(e)}")
+                with st.expander("🔍 Error Details"):
+                    st.exception(e)
+        
+        # Show instructions
+        st.info("""
+        💡 **Instructions:**
+        1. Go to the **"Data Generation"** tab
+        2. Generate your data
+        3. Download the data as a ZIP file
+        4. Come back to this tab and upload the ZIP file
+        5. Click "Load Data to Database" to start querying
+        """)
+        
+        return  # Don't show chat interface until data is loaded
+    
+    # Step 2: Show chat interface (data is loaded)
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        st.success("✅ Data is loaded and ready for querying!")
+    with col2:
+        if st.button("🔄 Upload New Data", help="Clear current data and upload a new file"):
+            # Clear database tables
+            try:
+                schemas = st.session_state.chat_interface.get_schema_info()
+                if schemas:
+                    db_manager = st.session_state.chat_interface.db_manager
+                    if not db_manager.connection:
+                        db_manager.connect()
+                    cursor = db_manager.connection.cursor()
+                    for table_name in schemas.keys():
+                        cursor.execute(f'DROP TABLE IF EXISTS "{table_name}" CASCADE;')
+                    db_manager.connection.commit()
+                    cursor.close()
+            except Exception as e:
+                st.warning(f"Could not clear tables: {str(e)}")
+            
+            # Reset state
+            st.session_state.data_loaded = False
+            st.session_state.chat_history = []
+            st.session_state.chat_interface.refresh_schemas()
+            st.rerun()
     
     # Display database schema info
     with st.expander("📋 Database Schema", expanded=False):
@@ -318,50 +412,7 @@ def render_talk_to_data_page():
                 st.write(f"**{table_name}**")
                 st.dataframe(schema_df, use_container_width=True, hide_index=True)
         else:
-            st.info("No tables found in database. Generate some data first!")
-            
-            # Option to load generated data into database
-            if st.session_state.generated_data:
-                st.subheader("💾 Load Generated Data to Database")
-                st.info("You have generated data. Load it into PostgreSQL to query it.")
-                if st.button("📥 Load Generated Data to Database"):
-                    try:
-                        with st.spinner("Loading data to database..."):
-                            # Validate data exists
-                            if not st.session_state.generated_data:
-                                st.error("❌ No generated data available. Please generate data first.")
-                            else:
-                                st.session_state.chat_interface.db_manager.load_data_to_database(
-                                    st.session_state.generated_data,
-                                    st.session_state.tables if st.session_state.tables else {}
-                                )
-                                st.success("✅ Data loaded to database successfully!")
-                                # Refresh schemas
-                                st.session_state.chat_interface.refresh_schemas()
-                                st.rerun()
-                    except Exception as e:
-                        st.error(f"❌ Error loading data: {str(e)}")
-                        with st.expander("🔍 Error Details"):
-                            st.exception(e)
-            
-            # Option to load from saved session
-            sessions = st.session_state.data_storage.list_sessions()
-            if sessions:
-                st.subheader("📂 Load from Saved Session")
-                session_options = [f"{s['session_id']} ({s.get('created_at', 'Unknown date')})" for s in sessions]
-                selected_session = st.selectbox("Select a data session to load", session_options)
-                
-                if st.button("📥 Load Selected Session to Database"):
-                    try:
-                        session_id = sessions[session_options.index(selected_session)]['session_id']
-                        loaded_data = st.session_state.data_storage.load_data(session_id)
-                        
-                        with st.spinner("Loading data to database..."):
-                            st.session_state.chat_interface.db_manager.load_data_to_database(loaded_data)
-                        st.success(f"✅ Loaded {len(loaded_data)} table(s) to database!")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"❌ Error loading session: {str(e)}")
+            st.info("No tables found in database.")
     
     # Chat interface
     st.subheader("💭 Conversation")

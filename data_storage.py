@@ -167,4 +167,41 @@ class DataStorage:
                 df.to_csv(csv_path, index=False)
         
         return output_dir
+    
+    def load_from_zip(self, zip_file) -> Dict[str, List[Dict]]:
+        """
+        Load data from an uploaded ZIP file.
+        
+        Args:
+            zip_file: File-like object (from Streamlit file_uploader)
+            
+        Returns:
+            Dictionary mapping table names to row lists
+        """
+        import io
+        
+        data = {}
+        
+        # Read ZIP file from bytes
+        if isinstance(zip_file, bytes):
+            zip_buffer = io.BytesIO(zip_file)
+        else:
+            zip_buffer = io.BytesIO(zip_file.read())
+        
+        with zipfile.ZipFile(zip_buffer, 'r') as zipf:
+            # Get list of CSV files in the ZIP
+            csv_files = [f for f in zipf.namelist() if f.endswith('.csv')]
+            
+            for csv_file in csv_files:
+                # Extract table name from filename (remove .csv extension)
+                table_name = csv_file.replace('.csv', '').split('/')[-1]  # Handle subdirectories
+                
+                # Read CSV content
+                csv_content = zipf.read(csv_file).decode('utf-8')
+                df = pd.read_csv(io.StringIO(csv_content))
+                
+                # Convert to list of dictionaries
+                data[table_name] = df.to_dict('records')
+        
+        return data
 
